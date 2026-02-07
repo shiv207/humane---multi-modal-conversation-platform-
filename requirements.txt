@@ -1,0 +1,4 @@
+numpy>=1.24
+sounddevice>=0.4.6
+openai-whisper>=20231117
+groq>=0.8.0
