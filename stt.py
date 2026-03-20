@@ -1,116 +1,43 @@
 import io
 import os
-import queue
 import time
 import wave
-from collections import deque
+from dataclasses import dataclass
+from typing import Optional, Protocol, runtime_checkable
 
 import numpy as np
-import sounddevice as sd
 from groq import Groq
 
 
-class Microphone:
-    
-    def __init__(self, sample_rate=16000):
-        self.sample_rate = sample_rate
-        self._stream = None
-        self._audio_queue = queue.Queue(maxsize=64)
-    
-    def __enter__(self):
-        self.start()
-        return self
-    
-    def __exit__(self, *args):
-        self.stop()
-    
-    def start(self):
-        if self._stream:
-            return
-            
-        self._stream = sd.InputStream(
-            channels=1,
-            samplerate=self.sample_rate,
-            dtype="float32",
-            blocksize=1024,
-            callback=self._on_audio,
-        )
-        self._stream.start()
-    
-    def stop(self):
-        if self._stream:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
-        
-        with self._audio_queue.mutex:
-            self._audio_queue.queue.clear()
-    
-    def _on_audio(self, audio_data, frames, time_info, status):
-        if status:
-            print(f"[Audio] {status}")
-        
-        try:
-            self._audio_queue.put_nowait(audio_data.copy())
-        except queue.Full:
-            pass
-    
-    def listen_for_speech(self, 
-                         volume_threshold=0.01,
-                         silence_seconds=0.7,
-                         max_seconds=8.0):
-        if not self._stream:
-            raise RuntimeError("Microphone not started")
-        
-        phrase = []
-        pre_buffer = deque(maxlen=int(0.3 * self.sample_rate / 1024))
-        is_speaking = False
-        silence_start = None
-        start_time = time.monotonic()
-        
-        while time.monotonic() - start_time < max_seconds:
-            try:
-                chunk = self._audio_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            
-            volume = float(np.sqrt(np.mean(chunk ** 2)))
-            
-            if not is_speaking:
-                pre_buffer.append(chunk)
-                if volume >= volume_threshold:
-                    is_speaking = True
-                    phrase.extend(list(pre_buffer))
-                    pre_buffer.clear()
-                continue
-            
-            phrase.append(chunk)
-            
-            if volume < volume_threshold / 2:
-                if silence_start is None:
-                    silence_start = time.monotonic()
-                elif time.monotonic() - silence_start >= silence_seconds:
-                    break
-            else:
-                silence_start = None
-        
-        if not phrase:
-            return None
-        
-        return np.concatenate(phrase, axis=0).flatten().astype("float32")
+@dataclass
+class SpeechSegment:
+    """Represents the output of the speech encoder (tokens + text)."""
+
+    text: str
+    tokens: Optional[list[int]] = None
+    latency_ms: Optional[float] = None
 
 
-class SpeechToText:
+@runtime_checkable
+class SpeechEncoder(Protocol):
+    """Interface implemented by STT/encoder engines (e.g., Whisper, Mimi)."""
+
+    def encode(self, audio: np.ndarray, sample_rate: int) -> SpeechSegment:
+        """Convert PCM audio into semantic tokens."""
+
+
+class SpeechToText(SpeechEncoder):
     
     def __init__(self, api_key=None, model="whisper-large-v3-turbo"):
         self.groq = Groq(api_key=api_key or os.getenv("GROQ_API_KEY"))
         self.model = model
     
-    def transcribe(self, audio, sample_rate):
+    def encode(self, audio: np.ndarray, sample_rate: int) -> SpeechSegment:
         if audio is None or len(audio) == 0:
-            return ""
+            return SpeechSegment(text="")
         
         wav_bytes = self._to_wav(audio, sample_rate)
+        start = time.monotonic()
         
         try:
             result = self.groq.audio.transcriptions.create(
@@ -120,10 +47,32 @@ class SpeechToText:
                 temperature=0.0,
                 response_format="text",
             )
-            return result.strip()
+            latency = (time.monotonic() - start) * 1000
+            return SpeechSegment(text=result.strip(), latency_ms=latency)
         except Exception as e:
             print(f"[STT Error] {e}")
+            return SpeechSegment(text="")
+
+    def transcribe_bytes(self, audio_bytes: bytes, filename: str = "audio.webm") -> str:
+        if not audio_bytes:
             return ""
+
+        try:
+            result = self.groq.audio.transcriptions.create(
+                file=(filename, audio_bytes),
+                model=self.model,
+                language="en",
+                temperature=0.0,
+                response_format="text",
+            )
+            return result.strip()
+        except Exception as e:
+            print(f"[STT Bytes Error] {e}")
+            return ""
+    
+    def transcribe(self, audio, sample_rate):
+        """Compatibility shim for earlier code paths."""
+        return self.encode(audio, sample_rate).text
     
     def _to_wav(self, audio, sample_rate):
         audio = np.clip(audio, -1.0, 1.0)
